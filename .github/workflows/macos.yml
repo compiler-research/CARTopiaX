@@ -25,8 +25,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Homebrew disabled python@3.9 on 2026-10-15, and the ROOT that BioDynaMo
+      # downloads is built against Python 3.9, so take it from setup-python.
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: '3.9'
+
+      # With -DNOPYENV=YES, BioDynaMo's CMakeLists.txt sets Python3_EXECUTABLE
+      # to Homebrew's python3.9 on macOS, so link the setup-python one there.
+      - name: Link Python 3.9 where BioDynaMo looks for it
+        run: ln -sf "${{ steps.python.outputs.python-path }}" "$(brew --prefix)/bin/python3.9"
+
+      # qt@5 is left out: BioDynaMo only needs Qt for ParaView, which is off
       - name: Install prerequisites
-        run: brew install libomp open-mpi python@3.9 wget cmake ninja bash tbb qt@5
+        run: brew install libomp open-mpi wget cmake ninja bash tbb
 
       # BioDynaMo's CMakeLists.txt expands a cache variable unquoted inside an
       # if(), which a CMake 4 configure rejects, so use an older CMake.
@@ -39,6 +52,10 @@ jobs:
 
       - name: Build BioDynaMo
         run: |
+          # OptimLib, bundled with BioDynaMo, clones Armadillo 11.4.x from
+          # gitlab.com/conradsnicta/armadillo-code, which has moved; redirect
+          # that URL to the new repository.
+          git config --global url."https://gitlab.com/armadillo-lib/armadillo-code.git".insteadOf "https://gitlab.com/conradsnicta/armadillo-code.git"
           git clone --depth 1 -b "$BDM_TAG" https://github.com/vgvassilev/biodynamo "$RUNNER_TEMP/biodynamo"
           cmake -S "$RUNNER_TEMP/biodynamo" -B "$RUNNER_TEMP/bdm-build" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DNOPYENV=YES -Dnuma=OFF \
