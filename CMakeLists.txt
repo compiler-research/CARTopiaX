@@ -4,7 +4,7 @@ project(CARTopiaX)
 
 # BioDynaMo curretly uses the C++17 standard.
 set(CMAKE_CXX_STANDARD 17)
-
+add_compile_options(-march=native -mno-fma)
 # Use BioDynaMo in this project.
 find_package(BioDynaMo REQUIRED)
 
