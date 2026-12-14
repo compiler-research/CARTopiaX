@@ -26,11 +26,16 @@
 #include "core/diffusion/diffusion_grid.h"
 #include "core/real_t.h"
 #include "core/util/root.h"
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
 namespace bdm {
+
+class Agent;
 
 /// Continuum model for the 3D heat equation with exponential decay
 ///
@@ -38,6 +43,11 @@ namespace bdm {
 /// Uses the Thomas algorithm for solving tridiagonal systems efficiently.
 class DiffusionThomasAlgorithm : public DiffusionGrid {
  public:
+  struct Uptake {
+    size_t idx;
+    ISubstanceInteractor* interactor;
+    Agent* agent;
+  };
   DiffusionThomasAlgorithm()
       : resolution_(0),
         d_space_(0.0),
@@ -60,8 +70,16 @@ class DiffusionThomasAlgorithm : public DiffusionGrid {
   void SetConcentration(int x, int y, int z, real_t amount) {
     SetConcentration(GetBoxIndex(x, y, z), amount);
   }
-
-  void SetConcentration(size_t idx, real_t amount);
+  /// Sets the concentration at a specific voxel without acquiring BiodynaMo's
+  /// per-voxel lock (callers guarantee disjoint voxel access across threads)
+  /// Forced inline so ADI sweeps vectorize without call overhead.
+  [[gnu::always_inline]] void SetConcentration(size_t idx, real_t amount) {
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    const real_t current = c1_[idx];
+    c1_[idx] = std::clamp(current + (amount - current), GetLowerThreshold(),
+                          GetUpperThreshold());
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+  }
 
   /// These methods are overridden but empty because they are not used.
   /// This should be fixed in future versions of BioDynaMo.
@@ -214,20 +232,18 @@ class DiffusionThomasAlgorithm : public DiffusionGrid {
   ///
   /// @param direction Direction being solved (0=X, 1=Y, 2=Z)
   /// @param outer Outer loop index
-  /// @param middle Middle loop index
   /// @param thomas_denom Precomputed denominators for this direction
   /// @param jump Index jump value for this direction
-  void ForwardElimination(int direction, int outer, int middle,
+  void ForwardElimination(int direction, int outer,
                           const std::vector<real_t>& thomas_denom, int jump);
 
   /// Perform back substitution step of Thomas algorithm
   ///
   /// @param direction Direction being solved (0=X, 1=Y, 2=Z)
   /// @param outer Outer loop index
-  /// @param middle Middle loop index
   /// @param thomas_c Precomputed coefficients for this direction
   /// @param jump Index jump value for this direction
-  void BackSubstitution(int direction, int outer, int middle,
+  void BackSubstitution(int direction, int outer,
                         const std::vector<real_t>& thomas_c, int jump);
 
   /// Get the linear index for given direction and loop indices
@@ -238,6 +254,29 @@ class DiffusionThomasAlgorithm : public DiffusionGrid {
   /// @param inner Inner loop index
   /// @return Linear index in the flattened array
   size_t GetLoopIndex(int direction, int outer, int middle, int inner) const;
+
+  void RebuildUptakeList();
+
+  std::vector<Uptake> uptakes_;                                       //!
+  std::vector<size_t> group_starts_;                                  //!
+  std::vector<size_t> task_bounds_;                                   //!
+  size_t in_bounds_ = 0;                                              //!
+  uint64_t uptake_iteration_ = std::numeric_limits<uint64_t>::max();  //!
+  std::vector<size_t> box_pos_;  //! scratch for the counting sort
+  std::vector<Uptake> sorted_;   //! scratch output buffer for the counting sort
+  const DiffusionThomasAlgorithm* uptake_source_ = nullptr;  //!
+  const DiffusionThomasAlgorithm* FindSharedUptakeList(
+      uint64_t iteration) const;
+
+  /// Boundary values in the order ApplyDirichletBoundaryConditions writes
+  /// them. Evaluate must always return the same value for the same arguments.
+  void ComputeBoundaryValues(real_t origin, real_t simulated_time);
+
+  std::vector<real_t> boundary_values_;                                     //!
+  real_t boundary_values_time_ = std::numeric_limits<real_t>::quiet_NaN();  //!
+  real_t boundary_values_origin_ =
+      std::numeric_limits<real_t>::quiet_NaN();            //!
+  const BoundaryCondition* boundary_values_bc_ = nullptr;  //!
 
   BDM_CLASS_DEF_OVERRIDE(DiffusionThomasAlgorithm, 1);
 };

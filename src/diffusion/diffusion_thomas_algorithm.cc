@@ -24,14 +24,19 @@
 #include "params/hyperparams.h"
 #include "core/agent/agent.h"
 #include "core/container/math_array.h"
+#include "core/diffusion/continuum_interface.h"
 #include "core/diffusion/diffusion_grid.h"
 #include "core/param/param.h"
 #include "core/real_t.h"
 #include "core/resource_manager.h"
+#include "core/scheduler.h"
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <omp.h>
 #include <string>
 #include <utility>
 #include <vector>
@@ -91,84 +96,125 @@ void DiffusionThomasAlgorithm::InitializeThomasAlgorithmVectors(
 // Apply Dirichlet boundary conditions to the grid
 void DiffusionThomasAlgorithm::ApplyDirichletBoundaryConditions() {
   // FIXME: Fix BioDynaMo by returning a view or c++20 std::span.
-  const int32_t* dimensions_ptr = GetDimensionsPtr();
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-  const real_t origin = dimensions_ptr[0];
-  const real_t simulated_time = GetSimulatedTime();
-#pragma omp parallel
-  {
-// We apply the Dirichlet boundary conditions to the first and last layers in
-// each direction For z=0 and z=resolution_-1
-#pragma omp for collapse(2)
-    for (int y = 0; y < resolution_; y++) {
-      for (int x = 0; x < resolution_; x++) {
-        const real_t real_x = origin + x * d_space_;
-        const real_t real_y = origin + y * d_space_;
-        // For z=0
-        int z = 0;
-        real_t real_z = origin + z * d_space_;
-        SetConcentration(x, y, z,
-                         GetBoundaryCondition()->Evaluate(
-                             real_x, real_y, real_z, simulated_time));
-        // For z=resolution_-1
-        z = resolution_ - 1;
-        real_z = origin + z * d_space_;
-        SetConcentration(x, y, z,
-                         GetBoundaryCondition()->Evaluate(
-                             real_x, real_y, real_z, simulated_time));
-      }
+  const int n = resolution_;
+  const size_t nn = static_cast<size_t>(n) * n;
+  const size_t face = 2 * nn;
+  assert(boundary_values_.size() == 3 * face &&
+         "DiffuseChemical must update the boundary values before this runs");
+  const real_t* const v = boundary_values_.data();
+  const int last = n - 1;
+  auto faces = [last](int i) {
+    return static_cast<int>(i == 0) + static_cast<int>(i == last);
+  };
+  auto write = [&](int x, int y, int z, real_t value) {
+    const size_t idx =
+        static_cast<size_t>(z) * nn + static_cast<size_t>(y) * n + x;
+    const int k = faces(x) + faces(y) + faces(z);
+    for (int r = 0; r < k; r++) {
+      SetConcentration(idx, value);
     }
-// For y=0 and y=resolution_-1
-#pragma omp for collapse(2)
-    for (int z = 0; z < resolution_; z++) {
-      for (int x = 0; x < resolution_; x++) {
-        const real_t real_x = origin + x * d_space_;
-        const real_t real_z = origin + z * d_space_;
-        // For y=0
-        int y = 0;
-        real_t real_y = origin + y * d_space_;
-        SetConcentration(x, y, z,
-                         GetBoundaryCondition()->Evaluate(
-                             real_x, real_y, real_z, simulated_time));
-        // For y=resolution_-1
-        y = resolution_ - 1;
-        real_y = origin + y * d_space_;
-        SetConcentration(x, y, z,
-                         GetBoundaryCondition()->Evaluate(
-                             real_x, real_y, real_z, simulated_time));
-      }
-    }
-// For x=0 and x=resolution_-1
-#pragma omp for collapse(2)
-    for (int z = 0; z < resolution_; z++) {
-      for (int y = 0; y < resolution_; y++) {
-        const real_t real_y = origin + y * d_space_;
-        const real_t real_z = origin + z * d_space_;
-        // For x=0
-        int x = 0;
-        real_t real_x = origin + x * d_space_;
-        SetConcentration(x, y, z,
-                         GetBoundaryCondition()->Evaluate(
-                             real_x, real_y, real_z, simulated_time));
-        // For x=resolution_-1
-        x = resolution_ - 1;
-        real_x = origin + x * d_space_;
-        SetConcentration(x, y, z,
-                         GetBoundaryCondition()->Evaluate(
-                             real_x, real_y, real_z, simulated_time));
+  };
+
+  // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+  // z = 0 and z = n - 1: whole faces
+  // Flattens each 2D face across DiffuseChemical()'s thread team; because the
+  // Z, Y, and X loops write to disjoint voxel sets, nowait skips two redundant
+  // inter-face barriers and the trailing omp barrier syncs once before ADI.
+#pragma omp for collapse(2) nowait
+  for (int y = 0; y < n; y++) {
+    for (int x = 0; x < n; x++) {
+      const size_t i = 2 * (static_cast<size_t>(y) * n + x);
+      write(x, y, 0, v[i]);
+      if (last != 0) {
+        write(x, y, last, v[i + 1]);
       }
     }
   }
+  // y = 0 and y = n - 1, without the z faces
+#pragma omp for collapse(2) nowait
+  for (int z = 1; z < last; z++) {
+    for (int x = 0; x < n; x++) {
+      const size_t i = face + 2 * (static_cast<size_t>(z) * n + x);
+      write(x, 0, z, v[i]);
+      write(x, last, z, v[i + 1]);
+    }
+  }
+  // x = 0 and x = n - 1, without the z and y faces
+#pragma omp for collapse(2) nowait
+  for (int z = 1; z < last; z++) {
+    for (int y = 1; y < last; y++) {
+      const size_t i = 2 * face + 2 * (static_cast<size_t>(z) * n + y);
+      write(0, y, z, v[i]);
+      write(last, y, z, v[i + 1]);
+    }
+  }
+  // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+#pragma omp barrier
 }
 
-// Sets the concentration at a specific voxel
-void DiffusionThomasAlgorithm::SetConcentration(size_t idx, real_t amount) {
-  // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-  const real_t* all_concentrations = GetAllConcentrations();
-  const real_t current_concentration = all_concentrations[idx];
-  ChangeConcentrationBy(idx, amount - current_concentration,
-                        InteractionMode::kAdditive, false);
-  // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+// Computing the boundary values in the order ApplyDirichletBoundaryConditions
+// writes them, using the same coordinate expressions as before.
+void DiffusionThomasAlgorithm::ComputeBoundaryValues(real_t origin,
+                                                     real_t simulated_time) {
+  const int n = resolution_;
+  const size_t face = 2 * static_cast<size_t>(n) * n;
+  boundary_values_.resize(3 * face);
+  real_t* const v = boundary_values_.data();
+  const BoundaryCondition* bc = GetBoundaryCondition();
+
+  // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,openmp-use-default-none)
+  // Caches boundary value outside the ADI parallel region when inputs change
+  // each collapse(2) loop writes a disjoint slice of boundary_values_ , so
+  // nowait skips inter-face barriers until the parallel region's exit barrier.
+#pragma omp parallel
+  {
+    // z = 0 and z = n - 1
+#pragma omp for collapse(2) nowait
+    for (int y = 0; y < n; y++) {
+      for (int x = 0; x < n; x++) {
+        const real_t real_x = origin + x * d_space_;
+        const real_t real_y = origin + y * d_space_;
+        const size_t i = 2 * (static_cast<size_t>(y) * n + x);
+        int z = 0;
+        v[i] =
+            bc->Evaluate(real_x, real_y, origin + z * d_space_, simulated_time);
+        z = n - 1;
+        v[i + 1] =
+            bc->Evaluate(real_x, real_y, origin + z * d_space_, simulated_time);
+      }
+    }
+    // y = 0 and y = n - 1
+#pragma omp for collapse(2) nowait
+    for (int z = 0; z < n; z++) {
+      for (int x = 0; x < n; x++) {
+        const real_t real_x = origin + x * d_space_;
+        const real_t real_z = origin + z * d_space_;
+        const size_t i = face + 2 * (static_cast<size_t>(z) * n + x);
+        int y = 0;
+        v[i] =
+            bc->Evaluate(real_x, origin + y * d_space_, real_z, simulated_time);
+        y = n - 1;
+        v[i + 1] =
+            bc->Evaluate(real_x, origin + y * d_space_, real_z, simulated_time);
+      }
+    }
+    // x = 0 and x = n - 1
+#pragma omp for collapse(2) nowait
+    for (int z = 0; z < n; z++) {
+      for (int y = 0; y < n; y++) {
+        const real_t real_y = origin + y * d_space_;
+        const real_t real_z = origin + z * d_space_;
+        const size_t i = 2 * face + 2 * (static_cast<size_t>(z) * n + y);
+        int x = 0;
+        v[i] =
+            bc->Evaluate(origin + x * d_space_, real_y, real_z, simulated_time);
+        x = n - 1;
+        v[i + 1] =
+            bc->Evaluate(origin + x * d_space_, real_y, real_z, simulated_time);
+      }
+    }
+  }
+  // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic,openmp-use-default-none)
 }
 
 // Flattens the 3D coordinates (x, y, z) into a 1D index
@@ -194,27 +240,52 @@ void DiffusionThomasAlgorithm::Step(real_t /*dt*/) {
   // bc_type be "Neumann" no matter what. In future versions of BioDynaMo this
   // should be fixed
 }
-
 // This method solves the Diffusion Diferential equation using the Alternating
 // Direction Implicit approach
 void DiffusionThomasAlgorithm::DiffuseChemical() {
-  ApplyBoundaryConditionsIfNeeded();
+  if (dirichlet_border_) {
+    const int32_t* dimensions_ptr = GetDimensionsPtr();
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    const real_t origin = dimensions_ptr[0];
+    const real_t simulated_time = GetSimulatedTime();
+    const size_t face = 2 * static_cast<size_t>(resolution_) * resolution_;
+    if (boundary_values_.size() != 3 * face ||
+        simulated_time != boundary_values_time_ ||
+        origin != boundary_values_origin_ ||
+        GetBoundaryCondition() != boundary_values_bc_) {
+      ComputeBoundaryValues(origin, simulated_time);
+      boundary_values_time_ = simulated_time;
+      boundary_values_origin_ = origin;
+      boundary_values_bc_ = GetBoundaryCondition();
+    }
+  }
+// Opens a single thread across all boundary updates and X/Y/Z ADI
+// sweeps to avoid 6-7 fork/join cycles per diffusion step;
+// barriers inside boundary and directional loops preserve sweep ordering.
 
-  // Solve for X-direction (direction = 0)
-  SolveDirectionThomas(0);
-  ApplyBoundaryConditionsIfNeeded();
-
-  // Solve for Y-direction (direction = 1)
-  SolveDirectionThomas(1);
-  ApplyBoundaryConditionsIfNeeded();
-
-  // Solve for Z-direction (direction = 2) if diffuse_on_z_axis is true
-  if (diffuse_on_z_axis_) {
-    SolveDirectionThomas(2);
+// NOLINTNEXTLINE(openmp-use-default-none)
+#pragma omp parallel
+  {
     ApplyBoundaryConditionsIfNeeded();
+
+    // Solve for X-direction (direction = 0)
+    SolveDirectionThomas(0);
+    ApplyBoundaryConditionsIfNeeded();
+
+    // Solve for Y-direction (direction = 1)
+    SolveDirectionThomas(1);
+    ApplyBoundaryConditionsIfNeeded();
+
+    // Solve for Z-direction (direction = 2) if diffuse_on_z_axis is true
+    if (diffuse_on_z_axis_) {
+      SolveDirectionThomas(2);
+      ApplyBoundaryConditionsIfNeeded();
+    }
   }
 
-  // Change of concentration levels because of agents
+  // Change of concentration levels because of agents. Keeps its own parallel
+  // region: its list rebuild has serial parts that are simpler outside the one
+  // above.
   ComputeConsumptionsSecretions();
 }
 
@@ -237,53 +308,66 @@ void DiffusionThomasAlgorithm::SolveDirectionThomas(int direction) {
   const std::vector<real_t>& thomas_c = *all_c.at(direction);
   const int jump = all_jumps.at(direction);
 
-#pragma omp parallel for collapse(2)
+// Distributes independent 2D planes across the active thread team.
+//(with low scheduling overhead and tail load balancing via (guided). while
+// inner loop vectorize across lines in each plane.implicit exit barrier syncs
+// axes.
+#pragma omp for schedule(guided)
   for (int outer = 0; outer < resolution_; outer++) {
-    for (int middle = 0; middle < resolution_; middle++) {
-      // Forward elimination step
-      ForwardElimination(direction, outer, middle, thomas_denom, jump);
-
-      // Back substitution step
-      BackSubstitution(direction, outer, middle, thomas_c, jump);
-    }
+    // ForwardElimination step
+    ForwardElimination(direction, outer, thomas_denom, jump);
+    // Back substitution step
+    BackSubstitution(direction, outer, thomas_c, jump);
   }
 }
-
 void DiffusionThomasAlgorithm::ForwardElimination(
-    int direction, int outer, int middle,
-    const std::vector<real_t>& thomas_denom, int jump) {
-  // Get initial index based on direction
-  size_t ind = GetLoopIndex(direction, outer, middle, 0);
+    int direction, int outer, const std::vector<real_t>& thomas_denom,
+    int jump) {
   // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-  const real_t* all_concentrations = GetAllConcentrations();
-  const real_t initial_concentration = all_concentrations[ind];
-  SetConcentration(ind, initial_concentration / thomas_denom[0]);
+  real_t* const c = c1_.data();
+  const real_t* const denom = thomas_denom.data();
+  const real_t coeff = spatial_diffusion_coeff_;
+  const int n = resolution_;
 
+  const size_t base = GetLoopIndex(direction, outer, 0, 0);
+  const size_t inner_step = jump;
+  const size_t middle_step = (direction == 0) ? jump_j_ : jump_i_;
+
+  for (int middle = 0; middle < n; middle++) {
+    const size_t ind = base + middle * middle_step;
+    SetConcentration(ind, c[ind] / denom[0]);
+  }
   // Forward elimination loop
-  for (int inner = 1; inner < resolution_; inner++) {
-    ind = GetLoopIndex(direction, outer, middle, inner);
-    const real_t current_concentration = all_concentrations[ind];
-    const real_t prev_concentration = all_concentrations[ind - jump];
-    SetConcentration(ind, (current_concentration +
-                           spatial_diffusion_coeff_ * prev_concentration) /
-                              thomas_denom[inner]);
+  for (int inner = 1; inner < n; inner++) {
+    const real_t d = denom[inner];
+    const size_t row = base + inner * inner_step;
+    for (int middle = 0; middle < n; middle++) {
+      const size_t ind = row + middle * middle_step;
+      SetConcentration(ind, (c[ind] + coeff * c[ind - inner_step]) / d);
+    }
   }
   // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 }
 
 void DiffusionThomasAlgorithm::BackSubstitution(
-    int direction, int outer, int middle, const std::vector<real_t>& thomas_c,
-    int jump) {
+    int direction, int outer, const std::vector<real_t>& thomas_c, int jump) {
   // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-  const real_t* all_concentrations = GetAllConcentrations();
+  real_t* const c = c1_.data();
+  const real_t* const coeffs = thomas_c.data();
+  const int n = resolution_;
+
+  const size_t base = GetLoopIndex(direction, outer, 0, 0);
+  const size_t inner_step = jump;
+  const size_t middle_step = (direction == 0) ? jump_j_ : jump_i_;
 
   // Back substitution loop
-  for (int inner = resolution_ - 2; inner >= 0; inner--) {
-    const size_t ind = GetLoopIndex(direction, outer, middle, inner);
-    const real_t current_concentration = all_concentrations[ind];
-    const real_t next_concentration = all_concentrations[ind + jump];
-    SetConcentration(
-        ind, current_concentration - thomas_c[inner] * next_concentration);
+  for (int inner = n - 2; inner >= 0; inner--) {
+    const real_t coeff = coeffs[inner];
+    const size_t row = base + inner * inner_step;
+    for (int middle = 0; middle < n; middle++) {
+      const size_t ind = row + middle * middle_step;
+      SetConcentration(ind, c[ind] - coeff * c[ind + inner_step]);
+    }
   }
   // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 }
@@ -302,24 +386,186 @@ size_t DiffusionThomasAlgorithm::GetLoopIndex(int direction, int outer,
   }
 }
 
-void DiffusionThomasAlgorithm::ComputeConsumptionsSecretions() {
-  // This method is called to compute the consumptions and secretions of
-  // substances by the tumor cells. It iterates over all agents and applies the
-  // consumption and secretion behaviors defined in the TumorCell class.
+void DiffusionThomasAlgorithm::RebuildUptakeList() {
   ResourceManager* rm = bdm::Simulation::GetActive()->GetResourceManager();
-  // in a future version of BioDynaMo this should be parallelized getting the
-  // agents inside each chemical voxel and treating each voxel independently.
 
-  rm->ForEachAgent([this](bdm::Agent* agent) {
-    if (auto* interactor = dynamic_cast<ISubstanceInteractor*>(agent)) {
-      const Real3& pos = agent->GetPosition();
+  // Collect the agents in ForEachAgent order. Agents that do not interact
+  // with substances get an index past the end of the grid and are skipped.
+  uptakes_.resize(rm->GetNumAgents());
+
+  const size_t not_interactor = std::numeric_limits<size_t>::max();
+  const int numa_nodes = ThreadInfo::GetInstance()->GetNumaNodes();
+
+  size_t offset = 0;
+
+  for (int numa = 0; numa < numa_nodes; numa++) {
+    const auto num_agents = static_cast<int64_t>(rm->GetNumAgents(numa));
+
+// Collects agent interactors and voxel indices in parallel into disjoint
+// ForEachAgent ordered slots in uptakes_ for stable counting sort.
+
+// NOLINTNEXTLINE(openmp-use-default-none)
+#pragma omp parallel for
+    for (int64_t i = 0; i < num_agents; i++) {
+      Agent* agent =
+          rm->GetAgent(AgentHandle(static_cast<AgentHandle::NumaNode_t>(numa),
+                                   static_cast<AgentHandle::ElementIdx_t>(i)));
+
+      auto* interactor = dynamic_cast<ISubstanceInteractor*>(agent);
+
+      const size_t idx = (interactor != nullptr)
+                             ? DiffusionGrid::GetBoxIndex(agent->GetPosition())
+                             : not_interactor;
+
+      uptakes_[offset + i] = {idx, interactor, agent};
+    }
+
+    offset += num_agents;
+  }
+
+  const auto by_idx = [](const Uptake& a, const Uptake& b) {
+    return a.idx < b.idx;
+  };
+
+  const size_t num_boxes = GetNumBoxes();
+  const size_t n = uptakes_.size();
+
+  // Count how many agents are in each voxel.
+  box_pos_.assign(num_boxes, 0);
+  for (size_t i = 0; i < n; i++) {
+    const size_t idx = uptakes_[i].idx;
+    if (idx < num_boxes) {
+      box_pos_[idx]++;
+    }
+  }
+
+  // Turning the counts into start positions, and record where each
+  //    non-empty voxel's group starts.
+  group_starts_.clear();
+  size_t pos = 0;
+  for (size_t b = 0; b < num_boxes; b++) {
+    const size_t count = box_pos_[b];
+    box_pos_[b] = pos;
+    if (count != 0) {
+      group_starts_.push_back(pos);
+    }
+    pos += count;
+  }
+  in_bounds_ = pos;
+  group_starts_.push_back(in_bounds_);
+
+  // Putting every agent at its voxel's next free slot, going through the
+  // list in original order (this keeps it stable). Agents outside the
+  // grid go to the tail.
+  sorted_.resize(n);
+  size_t tail = in_bounds_;
+  for (size_t i = 0; i < n; i++) {
+    const Uptake& u = uptakes_[i];
+    if (u.idx < num_boxes) {
+      sorted_[box_pos_[u.idx]++] = u;
+    } else {
+      sorted_[tail++] = u;
+    }
+  }
+
+  std::stable_sort(sorted_.begin() + static_cast<std::ptrdiff_t>(in_bounds_),
+                   sorted_.end(), by_idx);
+
+  uptakes_.swap(sorted_);
+  const size_t num_groups = group_starts_.size() - 1;
+  const size_t num_tasks =
+      std::min(num_groups, 8 * static_cast<size_t>(omp_get_max_threads()));
+
+  task_bounds_.assign(1, 0);
+  for (size_t k = 1; k <= num_tasks; k++) {
+    const size_t target = in_bounds_ * k / num_tasks;
+    task_bounds_.push_back(static_cast<size_t>(
+        std::lower_bound(group_starts_.begin(), group_starts_.end(), target) -
+        group_starts_.begin()));
+  }
+}
+
+// Returns to another grid that already built its own uptake list this iteration
+// and has exactly the same voxel layout, so its list is valid here too.
+const DiffusionThomasAlgorithm* DiffusionThomasAlgorithm::FindSharedUptakeList(
+    uint64_t iteration) const {
+  const DiffusionThomasAlgorithm* found = nullptr;
+  bdm::Simulation::GetActive()->GetResourceManager()->ForEachContinuum(
+      [&](Continuum* cm) {
+        const auto* other = dynamic_cast<const DiffusionThomasAlgorithm*>(cm);
+        if (found == nullptr && other != nullptr && other != this &&
+            other->uptake_source_ == other &&
+            other->uptake_iteration_ == iteration &&
+            other->GetNumBoxes() == GetNumBoxes() &&
+            other->GetBoxLength() == GetBoxLength() &&
+            other->GetDimensions() == GetDimensions()) {
+          found = other;
+        }
+      });
+  return found;
+}
+void DiffusionThomasAlgorithm::ComputeConsumptionsSecretions() {
+  // Computes substance consumption and secretion across all interacting cells.
+  // Agents are grouped by chemical voxel once per step (shared across grids
+  // with identical geometry) so non-empty voxels can be updated  independently
+  // in parallel , while out-of-bounds agents fall back to the locked path
+  // below.
+  const uint64_t iteration =
+      bdm::Simulation::GetActive()->GetScheduler()->GetSimulatedSteps();
+
+  if (iteration != uptake_iteration_) {
+    uptake_source_ = FindSharedUptakeList(iteration);
+    if (uptake_source_ == nullptr) {
+      RebuildUptakeList();
+      uptake_source_ = this;
+    }
+    uptake_iteration_ = iteration;
+  }
+  const DiffusionThomasAlgorithm& src = *uptake_source_;
+  const std::vector<Uptake>& uptakes = src.uptakes_;
+  const std::vector<size_t>& group_starts = src.group_starts_;
+  const std::vector<size_t>& task_bounds = src.task_bounds_;
+  const size_t in_bounds = src.in_bounds_;
+
+  real_t* const c = c1_.data();
+  const real_t lower = GetLowerThreshold();
+  const real_t upper = GetUpperThreshold();
+  const int substance_id = GetContinuumId();
+
+  // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,openmp-use-default-none)
+  const auto num_tasks = static_cast<int64_t>(task_bounds.size()) - 1;
+
+// Processes disjoint, interaction-balanced voxel groups dynamically without
+// per-voxel spinlocks while preserving sequential agent order within each
+// voxel and balancing varying per-cell costs.
+#pragma omp parallel for schedule(dynamic, 1)
+  for (int64_t task = 0; task < num_tasks; task++) {
+    for (size_t group = task_bounds[task]; group < task_bounds[task + 1];
+         group++) {
+      const size_t idx = uptakes[group_starts[group]].idx;
+      real_t conc = c[idx];
+      for (size_t i = group_starts[group]; i < group_starts[group + 1]; i++) {
+        const real_t new_conc =
+            uptakes[i].interactor->ConsumeSecreteSubstance(substance_id, conc);
+        conc = std::clamp(conc + (new_conc - conc), lower, upper);
+      }
+      c[idx] = conc;
+    }
+  }
+  // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic,openmp-use-default-none)
+  for (size_t i = in_bounds; i < uptakes.size(); i++) {
+    if (uptakes[i].interactor != nullptr) {
+      const Real3& pos = uptakes[i].agent->GetPosition();
+
       const real_t conc = GetValue(pos);
+
       const real_t new_conc =
-          interactor->ConsumeSecreteSubstance(GetContinuumId(), conc);
+          uptakes[i].interactor->ConsumeSecreteSubstance(substance_id, conc);
+
       ChangeConcentrationBy(pos, new_conc - conc, InteractionMode::kAdditive,
                             false);
     }
-  });
+  }
 }
 
 }  // namespace bdm

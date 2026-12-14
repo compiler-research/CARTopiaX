@@ -32,12 +32,17 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <typeinfo>
 
 namespace bdm {
 
 Real4 InteractionVelocity::Calculate(const Agent* lhs, const Agent* rhs) const {
-  const auto* a = dynamic_cast<const Cell*>(lhs);
-  const auto* b = dynamic_cast<const Cell*>(rhs);
+  // Every agent in this model is a Cell (TumorCell or CarTCell)
+  // below already relied on that by dereferencing without a null check.
+  // NOLINTBEGIN(cppcoreguidelines-pro-type-static-cast-downcast)
+  const auto* a = static_cast<const Cell*>(lhs);
+  const auto* b = static_cast<const Cell*>(rhs);
+  // NOLINTEND(cppcoreguidelines-pro-type-static-cast-downcast)
 
   // Ignore self-interaction
   if (a->GetUid() == b->GetUid()) {
@@ -72,8 +77,16 @@ Real4 InteractionVelocity::Calculate(const Agent* lhs, const Agent* rhs) const {
   const real_t combined_radius = radius_a + radius_b;
   real_t temp_r = 0.0;
 
-  const auto* a_tumor = dynamic_cast<const TumorCell*>(a);
-  const auto* b_tumor = dynamic_cast<const TumorCell*>(b);
+  // TumorCell has no subclasses, so an exact type check gives the same answer
+  // as dynamic_cast without walking the class hierarchy for every pair.
+  // NOLINTBEGIN(cppcoreguidelines-pro-type-static-cast-downcast)
+  const auto* a_tumor = (typeid(*a) == typeid(TumorCell))
+                            ? static_cast<const TumorCell*>(a)
+                            : nullptr;
+  const auto* b_tumor = (typeid(*b) == typeid(TumorCell))
+                            ? static_cast<const TumorCell*>(b)
+                            : nullptr;
+  // NOLINTEND(cppcoreguidelines-pro-type-static-cast-downcast)
 
   if (distance < combined_radius) {
     // 1 - d/combined_radius

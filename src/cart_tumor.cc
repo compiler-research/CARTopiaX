@@ -65,6 +65,10 @@ int Simulate(int argc, const char** argv) {
     param->max_bound = sparam_ref->bounded_space_length / kHalf;
     param->simulation_time_step = sparam_ref->dt_step;
     param->statistics = sparam_ref->output_performance_statistics;
+    // Smaller agent batches in order to improve load balancing across
+    // clusterded cell
+    constexpr int kSchedulingBatchSize = 64;
+    param->scheduling_batch_size = kSchedulingBatchSize;
   };
 
   Simulation simulation(argc, argv, set_param);
