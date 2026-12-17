@@ -19,6 +19,7 @@ the model parameters, developed under Google Summer of Code (GSoC)
 for the compiler-research.org organization.
 """
 
+import hashlib
 import json
 import logging
 import subprocess
@@ -43,6 +44,9 @@ NUMBER_MONTE_CARLO = 3
 # BioDynaMo directory to execute the comand source thisbdm.sh, you can change it to your own path
 BIODYNAMO_DIR = "/home/usuario/Desktop/biodynamo/build/bin/thisbdm.sh"
 
+# Seconds of real (wall-clock) time between two checkpoints
+BACKUP_INTERVAL_SECONDS = 60
+
 # Other Hyperparameters for the optimization process
 # LOGGING
 logging.basicConfig(level=logging.INFO)
@@ -51,6 +55,8 @@ logging.basicConfig(level=logging.INFO)
 BDM_TOML_PATH = Path("./bdm.toml")
 # Directory for the parameters file params.json
 PARAMS_PATH = Path(__file__).resolve().parent.parent / "params.json"
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # Directories with the simulation output and the target data
 OUTPUT_DIR = Path(__file__).resolve().parent.parent / "output"
@@ -89,8 +95,31 @@ def run_ABM(params, seed):
     with open(PARAMS_PATH, "w") as f:
         json.dump(config, f, indent=2)
 
-    # Load the ByoDynaMo environment and run the ABM simulation using the BioDynaMo executable
-    subprocess.run(["bash", "-c", f"source {BIODYNAMO_DIR} && bdm run"], check=True)
+    run_with_checkpoint(config)
+
+
+# Run one simulation, resuming from its checkpoint if a previous run was interrupted
+def run_with_checkpoint(config):
+    # The name depends on the configuration, so a checkpoint is only reused for an identical run.
+    # It must be a bare file name: BioDynaMo writes to "tmp_" + name before renaming it
+    key = hashlib.sha1(json.dumps(config, sort_keys=True).encode()).hexdigest()[:12]
+    backup = PROJECT_ROOT / f"backup_{key}.root"
+    tmp_backup = PROJECT_ROOT / f"tmp_{backup.name}"
+    tmp_backup.unlink(missing_ok=True)  # may be half written
+
+    command = f"./build/CARTopiaX --backup {backup.name}"
+    if backup.exists():
+        logging.info("Resuming from %s", backup.name)
+        command += f" --restore {backup.name}"
+
+    subprocess.run(
+        ["bash", "-c", f"source {BIODYNAMO_DIR} && {command}"],
+        check=True,
+        cwd=PROJECT_ROOT,
+    )
+
+    # The run finished, so the checkpoint is no longer needed
+    backup.unlink(missing_ok=True)
 
 
 #######################################################
@@ -157,14 +186,21 @@ def objective(trial):
 
     logging.info(f"Trial {trial.number} | params={params}")
 
-    # Compute the error as the average of the errors from multiple Monte Carlo simulations varying the seed
-    total_error = 0
-    for seed in np.random.randint(0, 10000, NUMBER_MONTE_CARLO):
-        run_ABM(params, int(seed))
+    # Compute the error as the average of the errors from multiple Monte Carlo simulations varying the seed.
+    # Seeds and finished errors are saved in the database so an interrupted trial can be continued
+    seeds = trial.user_attrs.get("seeds")
+    if seeds is None:
+        seeds = [int(x) for x in np.random.randint(0, 10000, NUMBER_MONTE_CARLO)]
+    trial.set_user_attr("seeds", seeds)
+    errors = list(trial.user_attrs.get("errors", []))
+    trial.set_user_attr("errors", errors)
 
-        error = compute_error()
-        total_error += error
+    for seed in seeds[len(errors) :]:
+        run_ABM(params, seed)
+        errors.append(compute_error())
+        trial.set_user_attr("errors", errors)
 
+    total_error = sum(errors)
     error = total_error / NUMBER_MONTE_CARLO
 
     logging.info(f"Trial {trial.number} | error={error}")
@@ -186,6 +222,25 @@ def compute_error():
     if MODE == "custom":
         return compute_custom_error()
     raise ValueError(f"Unknown MODE: {MODE}")
+
+
+# Queue again the trials that did not finish (killed: RUNNING, crashed or stopped: FAIL).
+# Assumes only one optimize.py process uses this database at a time
+def requeue_interrupted_trials(study):
+    state = optuna.trial.TrialState
+    # Parameters that already have a result or are already queued
+    handled = [t.params for t in study.get_trials(states=(state.COMPLETE,))]
+    handled += [
+        t.system_attrs.get("fixed_params")
+        for t in study.get_trials(states=(state.WAITING,))
+    ]
+    # Newest first, so the latest interrupted run is resumed first
+    for trial in reversed(study.get_trials(states=(state.RUNNING, state.FAIL))):
+        if trial.params and trial.params not in handled:
+            study.enqueue_trial(trial.params, user_attrs=trial.user_attrs)
+            handled.append(trial.params)
+        if trial.state == state.RUNNING:
+            study.tell(trial.number, state=state.FAIL)
 
 
 # Function to set the export value in the bdm.toml file
@@ -215,6 +270,8 @@ def mse_against_target(csv_name, columns, minute=None):
 
     df_t = pd.read_csv(target, usecols=["total_minutes", *columns])
     df_s = pd.read_csv(sim, usecols=["total_minutes", *columns])
+    # A resumed run writes again the rows produced after its last checkpoint
+    df_s = df_s.drop_duplicates(subset="total_minutes", keep="last")
 
     if minute is not None:
         df_t = df_t[df_t["total_minutes"] == minute]
@@ -255,6 +312,20 @@ if __name__ == "__main__":
     try:
         # Change the export value in the bdm.toml file to False to disable visualization
         set_export_value(BDM_TOML_PATH, False)
+        toml = BDM_TOML_PATH.read_text()
+        if "[simulation]" not in toml:
+            BDM_TOML_PATH.write_text(
+                f"{toml}\n\n[simulation]\nbackup_interval = {BACKUP_INTERVAL_SECONDS}\n"
+            )
+
+        # Build once, the trials then execute the binary directly
+        subprocess.run(
+            ["bash", "-c", f"source {BIODYNAMO_DIR} && biodynamo build"],
+            check=True,
+            cwd=PROJECT_ROOT,
+        )
+
+        requeue_interrupted_trials(study)
 
         study.optimize(objective, n_trials=NUMBER_OF_TRIALS)
 
