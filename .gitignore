@@ -130,3 +130,6 @@ cout.txt
 
 #auxiliar_scripts
 auxiliar_scripts/
+
+backup_*.root
+tmp_backup_*.root
